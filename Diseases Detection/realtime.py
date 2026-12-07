@@ -24,14 +24,24 @@ yang sama dengan realtime.py atau di subfolder (mis. folder hasil 'Extract All')
     # kirim event ke broker MQTT (pip install paho-mqtt)
     python realtime.py --source 0 --mqtt-host 192.168.1.10
 
+    # notifikasi Telegram (pip install requests); token & chat id lewat environment variable
+    #   export TELEGRAM_TOKEN="123456:ABC..."   export TELEGRAM_CHAT_ID="123456789"
+    python realtime.py --source 0 --fps 1 --no-show
+
+    # model hasil export NCNN (folder best_ncnn_model) untuk Raspberry Pi
+    python realtime.py --weights results/best_ncnn_model --source 0 --fps 1 --no-show
+
 Agar tidak membunyikan alarm dari satu frame yang keliru, sebuah penyakit baru dianggap
 "terdeteksi" jika muncul di >= --min-hits dari --window frame terakhir, dan dianggap "hilang"
 jika tidak muncul sama sekali dalam --window frame terakhir. Event dikirim hanya saat status berubah.
 """
 import argparse
 import json
+import os
+import queue
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 from collections import deque
@@ -85,6 +95,88 @@ def make_publisher(mqtt_host=None, mqtt_port=1883, mqtt_topic="strawberry/diseas
     return publish
 
 
+# Nama penyakit untuk pesan Telegram
+NAMA_PENYAKIT = {
+    "angular_leafspot": "Bercak daun bersudut (angular leaf spot)",
+    "anthracnose_fruit_rot": "Busuk buah antraknosa",
+    "blossom_blight": "Hawar bunga (blossom blight)",
+    "gray_mold": "Kapang abu-abu (gray mold)",
+    "leaf_spot": "Bercak daun (leaf spot)",
+    "powdery_mildew_fruit": "Embun tepung pada buah",
+    "powdery_mildew_leaf": "Embun tepung pada daun",
+}
+
+
+def make_telegram_notifier(token, chat_id, cooldown=300.0):
+    """Mengembalikan (notify, send_text), atau (None, None) jika token/chat id kosong.
+
+    Pengiriman dilakukan di thread terpisah supaya inferensi tidak tertahan koneksi internet yang lambat.
+    notify(event, frame) mengirim foto hasil deteksi + keterangan; penyakit yang sama tidak dikirim ulang
+    sebelum `cooldown` detik berlalu (mencegah spam kalau deteksi muncul-hilang berulang).
+    """
+    if not token or not chat_id:
+        if token or chat_id:
+            print("Telegram dinonaktifkan: TELEGRAM_TOKEN dan TELEGRAM_CHAT_ID harus diisi keduanya.", flush=True)
+        return None, None
+
+    import requests
+
+    base = f"https://api.telegram.org/bot{token}"
+    jobs = queue.Queue(maxsize=20)
+    last_sent = {}
+
+    def worker():
+        while True:
+            text, jpg = jobs.get()
+            try:
+                if jpg:
+                    r = requests.post(
+                        f"{base}/sendPhoto",
+                        data={"chat_id": chat_id, "caption": text},
+                        files={"photo": ("deteksi.jpg", jpg, "image/jpeg")},
+                        timeout=30,
+                    )
+                else:
+                    r = requests.post(f"{base}/sendMessage", data={"chat_id": chat_id, "text": text}, timeout=30)
+                if not r.ok:
+                    print(f"Telegram gagal ({r.status_code}): {r.text[:200]}", flush=True)
+            except requests.RequestException as e:
+                print(f"Telegram gagal: {type(e).__name__}", flush=True)  # tanpa detail agar token di URL tidak ikut tercetak
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def enqueue(text, jpg=None):
+        try:
+            jobs.put_nowait((text, jpg))
+        except queue.Full:
+            print("Antrean Telegram penuh, pesan dilewati.", flush=True)
+
+    def send_text(text):
+        enqueue(text)
+
+    def notify(event, frame=None):
+        name = event["disease"]
+        now = time.time()
+        if now - last_sent.get(name, -cooldown) < cooldown:
+            return
+        last_sent[name] = now
+        text = (
+            f"\u26a0\ufe0f Terdeteksi: {NAMA_PENYAKIT.get(name, name)}\n"
+            f"Keyakinan tertinggi: {event.get('max_conf', 0):.0%} | Jumlah area: {event.get('count', 1)}\n"
+            f"Waktu: {event['time']}"
+        )
+        jpg = None
+        if frame is not None:
+            import cv2
+
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if ok:
+                jpg = buf.tobytes()
+        enqueue(text, jpg)
+
+    return notify, send_text
+
+
 def zip_kind(path):
     """'torch' jika zip itu sebenarnya file bobot PyTorch, 'arsip' jika zip biasa, None jika bukan zip valid."""
     try:
@@ -114,6 +206,8 @@ def find_weights(value):
 
     for base in (p, here / p):
         if base.is_file():
+            return str(base)
+        if base.is_dir() and any(base.glob("*.param")):  # folder hasil export NCNN (best_ncnn_model): dipakai apa adanya
             return str(base)
         if base.is_dir():  # path menunjuk ke folder: pakai best.pt (atau satu-satunya .pt) di dalamnya
             found = pick(base.rglob("best.pt")) or pick(base.rglob("*.pt"))
@@ -198,6 +292,9 @@ def main():
     ap.add_argument("--mqtt-host")
     ap.add_argument("--mqtt-port", type=int, default=1883)
     ap.add_argument("--mqtt-topic", default="strawberry/disease")
+    ap.add_argument("--telegram-token", default=os.environ.get("TELEGRAM_TOKEN"), help="token bot dari @BotFather (disarankan lewat env TELEGRAM_TOKEN)")
+    ap.add_argument("--telegram-chat-id", default=os.environ.get("TELEGRAM_CHAT_ID"), help="chat id penerima (env TELEGRAM_CHAT_ID)")
+    ap.add_argument("--telegram-cooldown", type=float, default=300, help="jeda minimal (detik) antar notifikasi untuk penyakit yang sama")
     args = ap.parse_args()
     if args.weights is None:  # pakai model terbaru jika ada, kalau tidak cari best.pt seperti biasa
         newest = Path(__file__).resolve().parent / DEFAULT_WEIGHTS
@@ -216,6 +313,9 @@ def main():
         raise SystemExit(f"Tidak bisa membuka sumber video: {args.source}")
 
     publish = make_publisher(args.mqtt_host, args.mqtt_port, args.mqtt_topic)
+    notify, send_text = make_telegram_notifier(args.telegram_token, args.telegram_chat_id, args.telegram_cooldown)
+    if send_text:
+        send_text("\u2705 Detektor penyakit strawberry aktif.")
     debouncer = Debouncer(args.window, args.min_hits)
     min_gap = 1.0 / args.fps if live else 0.0  # file video: semua frame diproses
     last = 0.0
@@ -254,8 +354,12 @@ def main():
 
             appeared, cleared = debouncer.update(stats.keys())
             stamp = datetime.now().isoformat(timespec="seconds")
+            annotated = result.plot() if (notify and appeared) else None
             for name in sorted(appeared):
-                publish({"time": stamp, "event": "detected", "disease": name, **stats.get(name, {})})
+                event = {"time": stamp, "event": "detected", "disease": name, **stats.get(name, {})}
+                publish(event)
+                if notify:
+                    notify(event, annotated)
             for name in sorted(cleared):
                 publish({"time": stamp, "event": "cleared", "disease": name})
 

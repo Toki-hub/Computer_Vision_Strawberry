@@ -32,8 +32,10 @@ yang sama dengan realtime.py atau di subfolder (mis. folder hasil 'Extract All')
     python realtime.py --weights results/best_ncnn_model --source 0 --fps 1 --no-show
 
 Agar tidak membunyikan alarm dari satu frame yang keliru, sebuah penyakit baru dianggap
-"terdeteksi" jika muncul di >= --min-hits dari --window frame terakhir, dan dianggap "hilang"
-jika tidak muncul sama sekali dalam --window frame terakhir. Event dikirim hanya saat status berubah.
+"terdeteksi" jika muncul di >= --min-hits dari --window frame terakhir DAN confidence tertingginya
+>= --alert-conf (default 0.75), dan dianggap "hilang" jika tidak muncul sama sekali dalam --window
+frame terakhir. Event dikirim hanya saat status berubah. Jika penyakit yang sama masih terdeteksi
+setelah --remind-after detik (default sehari), Telegram mengirim pengingat.
 """
 import argparse
 import json
@@ -53,22 +55,31 @@ DEFAULT_WEIGHTS = "results/best.pt"
 
 
 class Debouncer:
-    """Mengubah deteksi per-frame menjadi event 'muncul' / 'hilang' yang stabil."""
+    """Mengubah deteksi per-frame menjadi event 'muncul' / 'hilang' yang stabil.
 
-    def __init__(self, window=8, min_hits=3):
-        self.min_hits = min_hits
+    Sebuah penyakit dianggap 'muncul' jika terlihat di >= min_hits dari `window` frame terakhir DAN
+    confidence tertingginya dalam jendela itu >= alert_conf. Dianggap 'hilang' jika tidak terlihat
+    sama sekali (pada confidence berapa pun >= --conf) dalam `window` frame terakhir.
+    """
+
+    def __init__(self, window=8, min_hits=3, alert_conf=0.75):
+        self.min_hits, self.alert_conf = min_hits, alert_conf
         self.history = deque(maxlen=window)
         self.active = set()
 
     def update(self, found):
-        """found: kumpulan nama kelas yang terdeteksi pada frame ini. Mengembalikan (muncul, hilang)."""
-        self.history.append(set(found))
-        counts = {}
+        """found: dict {nama_kelas: confidence tertinggi pada frame ini}. Mengembalikan (muncul, hilang)."""
+        self.history.append(dict(found))
+        hits, peak = {}, {}
         for frame in self.history:
-            for name in frame:
-                counts[name] = counts.get(name, 0) + 1
-        appeared = {n for n, c in counts.items() if c >= self.min_hits and n not in self.active}
-        cleared = {n for n in self.active if counts.get(n, 0) == 0}
+            for name, conf in frame.items():
+                hits[name] = hits.get(name, 0) + 1
+                peak[name] = max(peak.get(name, 0.0), conf)
+        appeared = {
+            n for n, c in hits.items()
+            if c >= self.min_hits and peak[n] >= self.alert_conf and n not in self.active
+        }
+        cleared = {n for n in self.active if hits.get(n, 0) == 0}
         self.active = (self.active | appeared) - cleared
         return appeared, cleared
 
@@ -288,6 +299,8 @@ def main():
     ap.add_argument("--fps", type=float, default=5, help="batas inferensi per detik untuk webcam/stream (hemat CPU/daya)")
     ap.add_argument("--window", type=int, default=8)
     ap.add_argument("--min-hits", type=int, default=3)
+    ap.add_argument("--alert-conf", type=float, default=0.75, help="confidence minimum agar alarm dikirim (--conf tetap jadi ambang kandidat)")
+    ap.add_argument("--remind-after", type=float, default=86400, help="detik; kirim pengingat jika penyakit yang sama masih terdeteksi")
     ap.add_argument("--show", action=argparse.BooleanOptionalAction, default=True, help="tampilkan jendela video (--no-show untuk headless)")
     ap.add_argument("--mqtt-host")
     ap.add_argument("--mqtt-port", type=int, default=1883)
@@ -316,7 +329,8 @@ def main():
     notify, send_text = make_telegram_notifier(args.telegram_token, args.telegram_chat_id, args.telegram_cooldown)
     if send_text:
         send_text("\u2705 Detektor penyakit strawberry aktif.")
-    debouncer = Debouncer(args.window, args.min_hits)
+    debouncer = Debouncer(args.window, args.min_hits, args.alert_conf)
+    since, reminded = {}, {}  # kapan penyakit mulai terdeteksi / kapan pengingat terakhir dikirim
     min_gap = 1.0 / args.fps if live else 0.0  # file video: semua frame diproses
     last = 0.0
     print(f"Model dimuat: {weights} | {len(names)} kelas: {list(names.values())}", flush=True)
@@ -352,7 +366,7 @@ def main():
                 s["count"] += 1
                 s["max_conf"] = round(max(s["max_conf"], float(box.conf)), 3)
 
-            appeared, cleared = debouncer.update(stats.keys())
+            appeared, cleared = debouncer.update({n: s["max_conf"] for n, s in stats.items()})
             stamp = datetime.now().isoformat(timespec="seconds")
             annotated = result.plot() if (notify and appeared) else None
             for name in sorted(appeared):
@@ -362,6 +376,17 @@ def main():
                     notify(event, annotated)
             for name in sorted(cleared):
                 publish({"time": stamp, "event": "cleared", "disease": name})
+
+            for name in appeared:
+                since[name] = now
+            for name in cleared:
+                since.pop(name, None)
+                reminded.pop(name, None)
+            if send_text:
+                for name, t0 in since.items():
+                    if now - reminded.get(name, t0) >= args.remind_after:
+                        reminded[name] = now
+                        send_text(f"\U0001F501 {NAMA_PENYAKIT.get(name, name)} masih terdeteksi sejak {datetime.fromtimestamp(t0):%d/%m %H:%M}")
 
             if args.show:
                 cv2.imshow("Strawberry disease (tekan q untuk keluar)", result.plot())

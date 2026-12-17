@@ -9,6 +9,12 @@ yang sama dengan realtime.py atau di subfolder (mis. folder hasil 'Extract All')
     # webcam laptop / USB (memakai results/best.pt)
     python realtime.py
 
+    # dengan filter buah strawberry dari model kematangan (two-stage filter)
+    python realtime.py --fruit-weights kematangan/results/best.pt
+
+    # uji filter sambil melihat kotak yang dibuang (kuning) & kotak buah (hijau)
+    python realtime.py --fruit-weights kematangan/results/best.pt --show-rejected --show-fruit
+
     # model lama (best.zip)
     python realtime.py --weights best.zip
 
@@ -53,6 +59,22 @@ from pathlib import Path
 # Model terbaru (best.pt dari "results (2).zip"), relatif ke folder realtime.py
 DEFAULT_WEIGHTS = "results/best.pt"
 
+# Penyakit yang wajib menempel pada buah strawberry saat --fruit-weights dipakai.
+# (gray_mold kadang juga muncul di bunga/batang; hapus dari set ini jika terlalu sering tersaring.)
+FRUIT_DISEASES = {
+    "powdery_mildew_fruit",
+    "anthracnose_fruit_rot",
+    "gray_mold",
+}
+
+# Kelas non-penyakit (jika suatu saat model penyakit dilatih dengan tambahan kelas sehat)
+NON_DISEASE_CLASSES = {
+    "strawberry_leaf",
+    "strawberry_fruit",
+    "ripe",
+    "unripe",
+}
+
 
 class Debouncer:
     """Mengubah deteksi per-frame menjadi event 'muncul' / 'hilang' yang stabil.
@@ -82,6 +104,84 @@ class Debouncer:
         cleared = {n for n in self.active if hits.get(n, 0) == 0}
         self.active = (self.active | appeared) - cleared
         return appeared, cleared
+
+
+def box_ios(inner, outer):
+    """Fraksi luas kotak 'inner' (penyakit) yang berada di dalam 'outer' (buah)."""
+    ix1 = max(inner[0], outer[0])
+    iy1 = max(inner[1], outer[1])
+    ix2 = min(inner[2], outer[2])
+    iy2 = min(inner[3], outer[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    inner_area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+    return inter / inner_area
+
+
+def center_inside(inner, outer):
+    """True jika titik tengah kotak penyakit berada di dalam kotak buah."""
+    cx = (inner[0] + inner[2]) / 2.0
+    cy = (inner[1] + inner[3]) / 2.0
+    return outer[0] <= cx <= outer[2] and outer[1] <= cy <= outer[3]
+
+
+def filter_fruit_diseases(disease_dets, fruit_boxes, min_ios=0.40):
+    """Pisahkan deteksi penyakit menjadi (accepted, rejected) berdasarkan overlap dengan buah strawberry.
+
+    Penyakit daun/bunga langsung masuk ke `accepted`.
+    Penyakit dalam FRUIT_DISEASES wajib overlap (IoS >= min_ios atau titik tengah di dalam buah).
+    """
+    accepted, rejected = [], []
+    for det in disease_dets:
+        if det["label"] not in FRUIT_DISEASES:
+            accepted.append(det)
+            continue
+
+        matched_fruit, best_ios = None, 0.0
+        for fb in fruit_boxes:
+            ios = box_ios(det["xyxy"], fb["xyxy"])
+            if (ios >= min_ios or center_inside(det["xyxy"], fb["xyxy"])) and ios >= best_ios:
+                best_ios = ios
+                matched_fruit = fb
+
+        if matched_fruit is not None:
+            out = dict(det)
+            out["fruit_state"] = matched_fruit["label"]
+            out["ios"] = round(best_ios, 2)
+            accepted.append(out)
+        else:
+            rejected.append(det)
+    return accepted, rejected
+
+
+def draw_detections(frame, accepted, rejected=(), fruit_boxes=(), show_rejected=False, show_fruit=False):
+    """Gambar kotak hasil filter di atas salinan frame (tidak mengubah frame asli)."""
+    import cv2
+
+    canvas = frame.copy()
+
+    if show_fruit:
+        for fb in fruit_boxes:
+            x1, y1, x2, y2 = map(int, fb["xyxy"])
+            text = f"{fb['label']} {fb['conf']:.2f}"
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 200, 0), 2)
+            cv2.putText(canvas, text, (x1, max(18, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1)
+
+    if show_rejected:
+        for d in rejected:
+            x1, y1, x2, y2 = map(int, d["xyxy"])
+            text = f"[filtered] {d['label']} {d['conf']:.2f}"
+            cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 215, 255), 1)
+            cv2.putText(canvas, text, (x1, max(18, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 215, 255), 1)
+
+    for d in accepted:
+        x1, y1, x2, y2 = map(int, d["xyxy"])
+        text = f"{d['label']} {d['conf']:.2f}"
+        if "fruit_state" in d:
+            text += f" ({d['fruit_state']})"
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        cv2.putText(canvas, text, (x1, max(20, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+
+    return canvas
 
 
 def make_publisher(mqtt_host=None, mqtt_port=1883, mqtt_topic="strawberry/disease"):
@@ -171,9 +271,13 @@ def make_telegram_notifier(token, chat_id, cooldown=300.0):
         if now - last_sent.get(name, -cooldown) < cooldown:
             return
         last_sent[name] = now
+        fruit_info = ""
+        if event.get("fruit_states"):
+            fruit_info = f"\nKondisi buah: {', '.join(event['fruit_states'])}"
         text = (
             f"\u26a0\ufe0f Terdeteksi: {NAMA_PENYAKIT.get(name, name)}\n"
-            f"Keyakinan tertinggi: {event.get('max_conf', 0):.0%} | Jumlah area: {event.get('count', 1)}\n"
+            f"Keyakinan tertinggi: {event.get('max_conf', 0):.0%} | Jumlah area: {event.get('count', 1)}"
+            f"{fruit_info}\n"
             f"Waktu: {event['time']}"
         )
         jpg = None
@@ -293,6 +397,11 @@ def is_live_source(source):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=None, help=f"file bobot hasil training (default: {DEFAULT_WEIGHTS}, atau best.pt di folder ini)")
+    ap.add_argument("--fruit-weights", default=None, help="opsional: bobot model kematangan (ripe/unripe) untuk memfilter penyakit buah")
+    ap.add_argument("--fruit-conf", type=float, default=0.30, help="confidence minimum model buah (default 0.30 agar buah mentah tidak mudah terlewat)")
+    ap.add_argument("--min-ios", type=float, default=0.40, help="minimum fraksi area kotak penyakit yang berada di dalam kotak buah")
+    ap.add_argument("--show-fruit", action="store_true", help="gambar kotak buah strawberry (hijau) di jendela video & Telegram")
+    ap.add_argument("--show-rejected", action="store_true", help="gambar kotak penyakit buah yang dibuang filter (kuning) untuk evaluasi")
     ap.add_argument("--source", default="0", help="indeks webcam (0, 1, ...), URL stream (http/rtsp), atau file video")
     ap.add_argument("--imgsz", type=int, default=640)
     ap.add_argument("--conf", type=float, default=0.35, help="naikkan jika terlalu banyak alarm palsu")
@@ -309,16 +418,20 @@ def main():
     ap.add_argument("--telegram-chat-id", default=os.environ.get("TELEGRAM_CHAT_ID"), help="chat id penerima (env TELEGRAM_CHAT_ID)")
     ap.add_argument("--telegram-cooldown", type=float, default=300, help="jeda minimal (detik) antar notifikasi untuk penyakit yang sama")
     args = ap.parse_args()
+
     if args.weights is None:  # pakai model terbaru jika ada, kalau tidak cari best.pt seperti biasa
         newest = Path(__file__).resolve().parent / DEFAULT_WEIGHTS
         args.weights = str(newest) if newest.is_file() else "best.pt"
     weights = resolve_weights(args.weights)  # sebelum import berat, supaya pesan error langsung muncul
+    fruit_weights = resolve_weights(args.fruit_weights) if args.fruit_weights else None
 
     import cv2
     from ultralytics import YOLO
 
     model = YOLO(weights)
     names = model.names
+    fruit_model = YOLO(fruit_weights) if fruit_weights else None
+
     source = int(args.source) if args.source.isdigit() else args.source
     live = is_live_source(source)
     cap = cv2.VideoCapture(source)
@@ -333,7 +446,9 @@ def main():
     since, reminded = {}, {}  # kapan penyakit mulai terdeteksi / kapan pengingat terakhir dikirim
     min_gap = 1.0 / args.fps if live else 0.0  # file video: semua frame diproses
     last = 0.0
-    print(f"Model dimuat: {weights} | {len(names)} kelas: {list(names.values())}", flush=True)
+    print(f"Model penyakit dimuat: {weights} | {len(names)} kelas: {list(names.values())}", flush=True)
+    if fruit_model:
+        print(f"Filter buah dimuat: {fruit_weights} | kelas: {list(fruit_model.names.values())}", flush=True)
     print("Berhenti: tekan q di jendela video, atau Ctrl+C di terminal.", flush=True)
 
     try:
@@ -359,18 +474,66 @@ def main():
             last = now
 
             result = model.predict(frame, imgsz=args.imgsz, conf=args.conf, verbose=False)[0]
-            stats = {}
+            disease_dets = []
             for box in result.boxes:
-                name = names[int(box.cls)]
-                s = stats.setdefault(name, {"count": 0, "max_conf": 0.0})
+                label = names[int(box.cls)]
+                if label in NON_DISEASE_CLASSES:
+                    continue
+                disease_dets.append({
+                    "xyxy": box.xyxy[0].tolist(),
+                    "label": label,
+                    "conf": float(box.conf),
+                })
+
+            fruit_boxes, rejected = [], []
+            if fruit_model is not None:
+                need_fruit = args.show_fruit or any(d["label"] in FRUIT_DISEASES for d in disease_dets)
+                if need_fruit:
+                    r_fruit = fruit_model.predict(frame, imgsz=args.imgsz, conf=args.fruit_conf, verbose=False)[0]
+                    for box in r_fruit.boxes:
+                        fruit_boxes.append({
+                            "xyxy": box.xyxy[0].tolist(),
+                            "label": r_fruit.names[int(box.cls)],
+                            "conf": float(box.conf),
+                        })
+                accepted, rejected = filter_fruit_diseases(disease_dets, fruit_boxes, min_ios=args.min_ios)
+            else:
+                accepted = disease_dets
+
+            stats = {}
+            for d in accepted:
+                name = d["label"]
+                s = stats.setdefault(name, {"count": 0, "max_conf": 0.0, "fruit_states": set()})
                 s["count"] += 1
-                s["max_conf"] = round(max(s["max_conf"], float(box.conf)), 3)
+                s["max_conf"] = round(max(s["max_conf"], d["conf"]), 3)
+                if "fruit_state" in d:
+                    s["fruit_states"].add(d["fruit_state"])
 
             appeared, cleared = debouncer.update({n: s["max_conf"] for n, s in stats.items()})
             stamp = datetime.now().isoformat(timespec="seconds")
-            annotated = result.plot() if (notify and appeared) else None
+
+            annotated = None
+            if (notify and appeared) or args.show:
+                annotated = draw_detections(
+                    frame,
+                    accepted,
+                    rejected=rejected,
+                    fruit_boxes=fruit_boxes,
+                    show_rejected=args.show_rejected,
+                    show_fruit=args.show_fruit,
+                )
+
             for name in sorted(appeared):
-                event = {"time": stamp, "event": "detected", "disease": name, **stats.get(name, {})}
+                s = stats.get(name, {})
+                event = {
+                    "time": stamp,
+                    "event": "detected",
+                    "disease": name,
+                    "count": s.get("count", 0),
+                    "max_conf": s.get("max_conf", 0.0),
+                }
+                if s.get("fruit_states"):
+                    event["fruit_states"] = sorted(s["fruit_states"])
                 publish(event)
                 if notify:
                     notify(event, annotated)
@@ -389,7 +552,7 @@ def main():
                         send_text(f"\U0001F501 {NAMA_PENYAKIT.get(name, name)} masih terdeteksi sejak {datetime.fromtimestamp(t0):%d/%m %H:%M}")
 
             if args.show:
-                cv2.imshow("Strawberry disease (tekan q untuk keluar)", result.plot())
+                cv2.imshow("Strawberry disease (tekan q untuk keluar)", annotated)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     except KeyboardInterrupt:
